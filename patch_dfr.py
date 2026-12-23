@@ -5,10 +5,13 @@ Deterministic patcher for 淡漠临时root (v13.01-suki) -> SukiSU Nova Fix (v6)
 This script modifies an unmodified upstream APK obtained from 淡漠QWQ on CoolApk:
   1. Applies the minimal 4-byte SigCheck bypass in classes.dex (only if the exact
      expected bytes match at 0x31f78) and recalculates DEX SHA-1 + Adler-32.
-  2. Replaces assets/rootstage.sh with rootstage_v6.sh.
-  3. Optionally bundles SukiSU Nova's uapi:6 ksud as assets/ksud_nova (fallback copy).
-  4. Runs zipalign + apksigner (v1/v2/v3) if Android build-tools are available.
-  5. Prints exact SHA-256 hashes of every modified entry for independent verification.
+  2. Replaces assets/rootstage.sh with rootstage_v6.sh (always normalized to LF).
+  3. Optionally bundles SukiSU Nova's uapi:6 ksud as assets/ksud_nova — accepts
+     either a raw ELF binary or directly a SukiSU Nova APK (auto-extracts the
+     obfuscated >1 MB lib/arm64-v8a/lib*.so).
+  4. Runs zipalign + apksigner (v1/v2/v3) on Linux, macOS, or Windows when
+     Android SDK build-tools are available.
+  5. Prints exact SHA-256 hashes of every modified entry for 1-to-1 verification.
 
 Zero third-party Python dependencies (Python 3.8+ standard library only).
 """
@@ -17,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import pathlib
 import shutil
 import struct
@@ -50,18 +54,72 @@ def sha256_file(path: pathlib.Path) -> str:
 
 
 def find_tool(name: str) -> str | None:
-    found = shutil.which(name)
-    if found:
-        return found
-    for sdk_root in (
-        pathlib.Path.home() / "Android/Sdk/build-tools",
-        pathlib.Path("/opt/android-sdk/build-tools"),
-    ):
-        if sdk_root.is_dir():
-            candidates = sorted(sdk_root.glob(f"*/{name}"), reverse=True)
+    is_win = os.name == "nt"
+    names = [f"{name}.exe", f"{name}.bat", name] if is_win else [name]
+
+    for n in names:
+        found = shutil.which(n)
+        if found:
+            return found
+
+    sdk_roots: list[pathlib.Path] = []
+    for env_var in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        val = os.environ.get(env_var)
+        if val:
+            sdk_roots.append(pathlib.Path(val) / "build-tools")
+
+    home = pathlib.Path.home()
+    sdk_roots.extend(
+        [
+            home / "Android/Sdk/build-tools",
+            home / "Library/Android/sdk/build-tools",
+            pathlib.Path("/opt/android-sdk/build-tools"),
+        ]
+    )
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        sdk_roots.append(pathlib.Path(local_app) / "Android/Sdk/build-tools")
+
+    for root in sdk_roots:
+        if not root.is_dir():
+            continue
+        for n in names:
+            candidates = sorted(root.glob(f"*/{n}"), reverse=True)
             if candidates:
                 return str(candidates[0])
     return None
+
+
+def load_ksud_nova_bytes(path: pathlib.Path) -> tuple[bytes, str]:
+    """Load ksud binary either directly from an ELF file or by auto-extracting from a SukiSU Nova APK."""
+    raw = path.read_bytes()
+    if raw.startswith(b"\x7fELF"):
+        return raw, f"ELF ({path.name})"
+    if zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path, "r") as zf:
+            candidates: list[tuple[int, str, bytes]] = []
+            for info in zf.infolist():
+                if not (
+                    info.filename.startswith("lib/arm64-v8a/lib")
+                    and info.filename.endswith(".so")
+                    and info.file_size > 1_000_000
+                ):
+                    continue
+                data = zf.read(info.filename)
+                if data.startswith(b"\x7fELF") and (
+                    b"KernelSU userspace cli" in data or b"com.sukisu.nova" in data
+                ):
+                    candidates.append((len(data), info.filename, data))
+            if not candidates:
+                raise ValueError(
+                    f"No >1 MB SukiSU Nova ksud ELF found under lib/arm64-v8a/ in {path}"
+                )
+            candidates.sort(reverse=True)
+            _, entry_name, data = candidates[0]
+            return data, f"APK entry {entry_name}"
+    raise ValueError(
+        f"{path} is neither a valid ELF binary nor a SukiSU Nova APK containing ksud."
+    )
 
 
 def patch_classes_dex(orig_dex: bytes) -> bytes:
@@ -91,7 +149,7 @@ def patch_classes_dex(orig_dex: bytes) -> bytes:
 def ensure_keystore(ks_path: pathlib.Path, alias: str, password: str) -> None:
     if ks_path.exists():
         return
-    keytool = shutil.which("keytool")
+    keytool = shutil.which("keytool.exe" if os.name == "nt" else "keytool") or shutil.which("keytool")
     if not keytool:
         raise RuntimeError(
             "keytool not found in PATH; pass an existing --keystore or --no-sign."
@@ -149,9 +207,14 @@ def main() -> int:
     )
     parser.add_argument(
         "--ksud-nova",
+        "--sukisu-nova-apk",
+        dest="ksud_nova",
         default=None,
         type=pathlib.Path,
-        help="Optional fallback SukiSU Nova ksud (uapi: 6) binary to bundle as assets/ksud_nova.",
+        help=(
+            "Optional fallback SukiSU Nova ksud (uapi: 6): pass either the raw ELF "
+            "binary OR the SukiSU Nova APK directly (auto-extracts lib/arm64-v8a/lib*.so)."
+        ),
     )
     parser.add_argument(
         "--keystore",
@@ -183,16 +246,18 @@ def main() -> int:
             file=sys.stderr,
         )
 
-    rootstage_bytes = args.rootstage.read_bytes()
+    raw_rootstage = args.rootstage.read_bytes()
+    if b"\r\n" in raw_rootstage:
+        print("WARN: Normalizing CRLF -> LF in rootstage script for Android mksh.", file=sys.stderr)
+    rootstage_bytes = raw_rootstage.replace(b"\r\n", b"\n")
+
     ksud_bytes = None
+    ksud_source = ""
     if args.ksud_nova is not None:
         if not args.ksud_nova.is_file():
-            print(f"ERROR: --ksud-nova not found: {args.ksud_nova}", file=sys.stderr)
+            print(f"ERROR: --ksud-nova/--sukisu-nova-apk not found: {args.ksud_nova}", file=sys.stderr)
             return 1
-        ksud_bytes = args.ksud_nova.read_bytes()
-        if not ksud_bytes.startswith(b"\x7fELF"):
-            print("ERROR: --ksud-nova is not a valid ELF binary.", file=sys.stderr)
-            return 1
+        ksud_bytes, ksud_source = load_ksud_nova_bytes(args.ksud_nova)
 
     with tempfile.TemporaryDirectory(prefix="dfr_patch_") as tmp:
         tmp_dir = pathlib.Path(tmp)
@@ -205,7 +270,7 @@ def main() -> int:
             orig_dex = zin.read("classes.dex")
             if sha256_bytes(orig_dex) != EXPECTED_ORIG_DEX_SHA256:
                 print(
-                    f"WARN: classes.dex SHA-256 differs from verified v13.01-suki.",
+                    "WARN: classes.dex SHA-256 differs from verified v13.01-suki.",
                     file=sys.stderr,
                 )
             patched_dex = patch_classes_dex(orig_dex)
@@ -235,7 +300,10 @@ def main() -> int:
         print(f"[2/4] Patched classes.dex: {sha256_bytes(patched_dex)} ({len(patched_dex)} B)")
         print(f"[2/4] rootstage.sh:        {sha256_bytes(rootstage_bytes)} ({len(rootstage_bytes)} B)")
         if ksud_bytes is not None:
-            print(f"[2/4] assets/ksud_nova:    {sha256_bytes(ksud_bytes)} ({len(ksud_bytes)} B)")
+            print(
+                f"[2/4] assets/ksud_nova:    {sha256_bytes(ksud_bytes)} "
+                f"({len(ksud_bytes)} B, from {ksud_source})"
+            )
 
         if args.no_sign:
             print(f"[DONE] Unsigned APK written to: {args.output}")
@@ -244,6 +312,7 @@ def main() -> int:
         zipalign = find_tool("zipalign")
         apksigner = find_tool("apksigner")
         if not zipalign or not apksigner:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(unaligned, args.output)
             print(
                 f"WARN: zipalign/apksigner not found (zipalign={zipalign}, apksigner={apksigner}). "
