@@ -1,0 +1,16 @@
+# Never commit closed-source APKs, binaries, or private signing keys to git
+*.apk
+*.apk.idsig
+*.keystore
+*.jks
+*.pk8
+*.pem
+*.ko
+ksud*
+lib*.so
+build/
+dist/
+out/
+__pycache__/
+*.pyc
+.DS_Store
