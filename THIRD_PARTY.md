@@ -1,7 +1,7 @@
 # Third-Party Components, Credits & Licenses
 # Thành phần bên thứ ba, Ghi công & Giấy phép
 
-> **EN:** This Git repository contains **only open-source patch scripts and documentation** (`rootstage_v6.sh`, `patch_dfr.py`, `README.md`, `README.vi.md`). No closed-source APK or compiled binary is committed to Git. If an optional prebuilt APK is attached in GitHub Releases, all third-party components and corresponding upstream sources are listed below.
+> **EN:** This Git repository contains **only open-source patch scripts and documentation** (`rootstage_v7.sh`, `patch_dfr.py`, `README.md`, `README.vi.md`). No closed-source APK or compiled binary is committed to Git. If an optional prebuilt APK is attached in GitHub Releases, all third-party components and corresponding upstream sources are listed below.
 >
 > **VI:** Repo Git này **chỉ chứa mã nguồn mở (script vá và tài liệu)**, không lưu file APK đóng nguồn hay binary biên dịch sẵn trong Git. Nếu có file APK dựng sẵn tùy chọn trong GitHub Releases, toàn bộ thành phần bên thứ ba và đúng nguồn gốc tương ứng được liệt kê dưới đây.
 

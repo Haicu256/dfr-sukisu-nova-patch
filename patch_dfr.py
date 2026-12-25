@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """
-Deterministic patcher for 淡漠临时root (v13.01-suki) -> SukiSU Nova Fix (v6).
+Deterministic patcher for 淡漠临时root (v13.01-suki) -> SukiSU Nova Fix (v7).
 
 This script modifies an unmodified upstream APK obtained from 淡漠QWQ on CoolApk:
-  1. Applies the minimal 4-byte SigCheck bypass in classes.dex (only if the exact
-     expected bytes match at 0x31f78) and recalculates DEX SHA-1 + Adler-32.
-  2. Replaces assets/rootstage.sh with rootstage_v6.sh (always normalized to LF).
+  1. Applies the minimal 4-byte SigCheck bypass in classes.dex (at 0x31f78) and,
+     unless --keep-periodic-job is passed, patches MainActivity.onCreate (at 0x2d3e0)
+     to skip registering the 15-minute periodic Job #77, then recalculates DEX
+     SHA-1 + Adler-32.
+  2. Replaces assets/rootstage.sh with rootstage_v7.sh (always normalized to LF).
   3. Optionally bundles SukiSU Nova's uapi:6 ksud as assets/ksud_nova — accepts
      either a raw ELF binary or directly a SukiSU Nova APK (auto-extracts the
      obfuscated >1 MB lib/arm64-v8a/lib*.so).
@@ -39,6 +41,12 @@ EXPECTED_ORIG_DEX_SHA256 = (
 SIGCHECK_OFFSET = 0x31F78
 SIGCHECK_ORIG_WINDOW = bytes.fromhex("380007001a079309")
 SIGCHECK_PATCHED_BYTES = bytes.fromhex("00000000")
+
+# MainActivity.onCreate: `if-eqz v0, +0x0048` (0x0e52 -> 0x0e9a) -> `goto/16 +0x0048`
+# Skips registering the 15-minute periodic AutoRootJobService (Job #77) & its log line.
+JOB77_OFFSET = 0x2D3E0
+JOB77_ORIG_WINDOW = bytes.fromhex("3800480013024d00")
+JOB77_PATCHED_BYTES = bytes.fromhex("29004800")
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -122,7 +130,7 @@ def load_ksud_nova_bytes(path: pathlib.Path) -> tuple[bytes, str]:
     )
 
 
-def patch_classes_dex(orig_dex: bytes) -> bytes:
+def patch_classes_dex(orig_dex: bytes, disable_periodic_job: bool = True) -> bytes:
     if len(orig_dex) < SIGCHECK_OFFSET + len(SIGCHECK_ORIG_WINDOW):
         raise ValueError(
             f"classes.dex too small ({len(orig_dex)} B); unsupported APK version."
@@ -137,6 +145,16 @@ def patch_classes_dex(orig_dex: bytes) -> bytes:
 
     buf = bytearray(orig_dex)
     buf[SIGCHECK_OFFSET : SIGCHECK_OFFSET + 4] = SIGCHECK_PATCHED_BYTES
+
+    if disable_periodic_job:
+        jwin = orig_dex[JOB77_OFFSET : JOB77_OFFSET + len(JOB77_ORIG_WINDOW)]
+        if jwin != JOB77_ORIG_WINDOW:
+            raise ValueError(
+                f"Unexpected bytes at classes.dex+{hex(JOB77_OFFSET)}: "
+                f"got {jwin.hex()}, expected {JOB77_ORIG_WINDOW.hex()}. "
+                "Refusing to patch Job #77 on a mismatched APK version."
+            )
+        buf[JOB77_OFFSET : JOB77_OFFSET + 4] = JOB77_PATCHED_BYTES
 
     # Recompute DEX SHA-1 (bytes 12..32 cover [32:]) and Adler-32 (bytes 8..12 cover [12:])
     digest = hashlib.sha1(buf[32:]).digest()
@@ -201,9 +219,14 @@ def main() -> int:
     )
     parser.add_argument(
         "--rootstage",
-        default=script_dir / "rootstage_v6.sh",
+        default=script_dir / "rootstage_v7.sh",
         type=pathlib.Path,
-        help="Path to patched rootstage script (default: rootstage_v6.sh).",
+        help="Path to patched rootstage script (default: rootstage_v7.sh).",
+    )
+    parser.add_argument(
+        "--keep-periodic-job",
+        action="store_true",
+        help="Keep the original 15-minute periodic AutoRootJobService (Job #77).",
     )
     parser.add_argument(
         "--ksud-nova",
@@ -273,7 +296,9 @@ def main() -> int:
                     "WARN: classes.dex SHA-256 differs from verified v13.01-suki.",
                     file=sys.stderr,
                 )
-            patched_dex = patch_classes_dex(orig_dex)
+            patched_dex = patch_classes_dex(
+                orig_dex, disable_periodic_job=not args.keep_periodic_job
+            )
 
             with zipfile.ZipFile(unaligned, "w") as zout:
                 for info in zin.infolist():

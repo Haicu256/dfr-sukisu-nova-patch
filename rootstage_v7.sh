@@ -1,20 +1,18 @@
 #!/system/bin/sh
-# 淡漠临时root —— root 阶段脚本（v13.01-suki：SukiSU 适配版）
+# 淡漠临时root —— root 阶段脚本（v13.01-suki-v7：SukiSU 适配 + 零后台冗余加固版）
 #
-# 语义基线 = 上游 v13.01（v8.9 实测拿到真 root 的那条链），本版只做「管理器血统」相关加固：
-#   ① 管理器包名不再写死 com.sevenk.core：
-#      先读 App「选择管理器」写入的 shared_prefs/dsh_mgr.xml 里的 pkg，
-#      读不到再按 SukiSU Nova → 7kimisu → 官方 KernelSU → KSUNext → SukiSU Ultra → ReSukiSU 探测。
-#   ② ksud 定位修复：原版 `[ -f "$CE/ksud" ]` 拿到的是**本脚本自己**（会被当成 ksud 执行，
-#      递归重跑 root 阶段）。现在只认真正 ELF 的 ksud：管理器自带 libksud.so → 本工具预置的
-#      $CE/files/ksud（assets/ksud 释放点）；$CE/ksud 仅作最后兜底且必须通过 ELF 头校验。
-#   ③ SukiSU Nova（com.sukisu.nova）本身不带 libksud.so ⇒ 自动落到预置 ksud，
-#      late-load 的 --package-name 用它，SukiSU 管理器才能把本应用/驱动认成自己的。
-#   ④ 其余（驱动可见性轮询、SELinux 收口、三条件标记、只检测不重打的守护）与原版一致。
-#
-# 谁调它：① 内核 helper（DirtyFrag LKM 的 call_usermodehelper），会带参数，本脚本忽略；
-#         ② App 的 su 通道（已有 root 时即时收口）：sh /data/user/0/df.r/dsh
-# 占位符 __KMI_LIST__ 由 App 释放时替换为「本机 KMI 候选」（按优先级，空格分隔）。
+# 相比 v6 新增修复：
+#   ① Fast-path 快速校验（位于 DFR_DETACHED 之前）：若本次开机已完成装载、ksu_ok 有效、
+#      mgr 与当前配置一致且 /data/adb/ksu/bin/ksud & /data/adb/ksud 为有效 ELF，
+#      直接保持 SELinux Enforcing、不 fork 后台 shell、不解压、不覆写日志、不重启管理器，
+#      < 50ms 同步返回。
+#   ② 彻底移除无用的 24h guard.sh 轮询守护（APK Java/native 均不读取 guard.log/root_lost），
+#      并顺手清理历史残留 guard.sh/guard.log 与 Job #77。
+#   ③ _extract 仅在目标缺失、非 ELF 或 APK 更新后才解压（杜绝重复写入 16.4 MB 闪存），
+#      并同步应用目录 UID:GID 避免 installd GID 告警。
+#   ④ launch_sukisu_nova 仅在本次刚完成内核装载（DFR_POST_INSMOD=1 或刚装载驱动）时触发，
+#      自检/重入时绝不 force-stop 或抢占前台。
+#   ⑤ DFR_POST_INSMOD=1 阶段改为追加写 dfr-rootstage.log，保留完整冷启动日志。
 
 PATH=/system/bin:/vendor/bin:/system/xbin:/sbin:$PATH
 export PATH
@@ -23,6 +21,7 @@ MGR=com.sevenk.core
 SUKI=com.sukisu.nova
 NOW=$(date +%s)
 BOOT=$((NOW - $(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)))
+BOOT_MIN=$((BOOT - 15))
 DE=/data/user_de/0/df.r
 CE=/data/user/0/df.r
 LOG=$CE/root.log
@@ -33,6 +32,66 @@ KMIS="__KMI_LIST__"
 ALLMGR="com.sukisu.nova com.sevenk.core me.weishu.kernelsu com.rifsxd.ksunext com.sukisu.ultra com.resukisu.resukisu com.kernelsu.manager"
 
 say() { echo "$@"; echo "$@" >>"$LOG" 2>/dev/null; }
+
+pref_mgr() {
+  _p=""
+  for f in "$CE/shared_prefs/dsh_mgr.xml" "$DE/shared_prefs/dsh_mgr.xml"; do
+    [ -f "$f" ] || continue
+    _p=$(sed -n 's/.*name="pkg"[^>]*>\([^<]*\)<.*/\1/p' "$f" 2>/dev/null | head -1)
+    [ -n "$_p" ] && break
+  done
+  echo "$_p"
+}
+
+is_elf() {
+  [ -f "$1" ] || return 1
+  [ "$(head -c 4 "$1" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]
+}
+
+mod_loaded() {
+  grep -qiE 'kernelsu|kernelsu_|sukisu|resukisu|ksunext|kowsu|7ksu|7kimisu|kimi|kernel_su|^ksu' /proc/modules 2>/dev/null && return 0
+  for m in /sys/module/*ksu* /sys/module/*kimi* /sys/module/*sukisu*; do
+    [ -e "$m" ] && return 0
+  done
+  return 1
+}
+
+cleanup_legacy_guard() {
+  rm -f "$CE/guard.sh" "$CE/guard.log" "$CE/root_lost" 2>/dev/null
+  cmd jobscheduler cancel df.r 77 </dev/null >/dev/null 2>&1 || true
+  for _pid in $(ps -Ao pid,args 2>/dev/null | awk '($2=="/data/user/0/df.r/guard.sh" || (($2=="sh" || $2=="/system/bin/sh") && $3=="/data/user/0/df.r/guard.sh")) {print $1}'); do
+    [ "$_pid" != "$$" ] && [ "$_pid" != "$PPID" ] && kill -9 "$_pid" 2>/dev/null || true
+  done
+}
+
+# ── Fast-path：本开机已完成 root 收口且配置未变更 ⇒ 同步快速返回，不降 SELinux、不解压、不 fork ──
+if [ "${DFR_POST_INSMOD:-0}" != "1" ] && [ "${DFR_FORCE_FULL:-0}" != "1" ]; then
+  _drv_ok=0
+  if mod_loaded; then
+    _drv_ok=1
+  elif [ -f "$CE/ksu_loaded" ] && [ "$(stat -c %Y "$CE/ksu_loaded" 2>/dev/null || echo 0)" -ge "$BOOT_MIN" ] 2>/dev/null; then
+    _drv_ok=1
+  fi
+  if [ "$_drv_ok" = "1" ] \
+    && [ -f "$MARK" ] \
+    && [ "$(stat -c %Y "$MARK" 2>/dev/null || echo 0)" -ge "$BOOT_MIN" ] 2>/dev/null \
+    && is_elf /data/adb/ksu/bin/ksud \
+    && is_elf /data/adb/ksud; then
+    _cur_mgr=$(pref_mgr)
+    _ok_mgr=$(sed -n 's/.*mgr=\([^ ]*\).*/\1/p' "$MARK" 2>/dev/null | head -1)
+    _mgr_match=0
+    if [ -n "$_cur_mgr" ]; then
+      [ "$_cur_mgr" = "$_ok_mgr" ] && _mgr_match=1
+    elif [ -n "$_ok_mgr" ]; then
+      _mgr_match=1
+    fi
+    if [ "$_mgr_match" = "1" ]; then
+      cleanup_legacy_guard
+      echo "OK root 就绪（快速校验通过，保持 Enforcing，mgr=$_ok_mgr）"
+      exit 0
+    fi
+  fi
+fi
 
 # ── 关键：内核 helper 拉起的这条进程链活不长（实测启动 ksud 后整个脚本就没了），
 #    所以第一步就把自己脱离父进程重新执行，由 init 收养，才能跑完整套激活流程。
@@ -63,32 +122,20 @@ else
 fi
 trap 'rm -rf "$_LOCK"' EXIT
 
-# 旁路日志：直接写下载目录（应用只显示 15 行尾部，靠它才能看到完整过程）
+# 旁路日志：直接写下载目录（DFR_POST_INSMOD=1 改为追加，不覆盖前段冷启动日志）
 SIDE=/sdcard/Download/dfr-rootstage.log
 side() { echo "[$(date '+%H:%M:%S')] $*" >>"$SIDE" 2>/dev/null; }
-: >"$SIDE" 2>/dev/null || {
+if [ "${DFR_POST_INSMOD:-0}" != "1" ]; then
+  : >"$SIDE" 2>/dev/null || {
+    SIDE=/data/local/tmp/dfr-rootstage.log
+    : >"$SIDE" 2>/dev/null
+  }
+elif [ ! -w "$SIDE" ] && [ -w /data/local/tmp/dfr-rootstage.log ]; then
   SIDE=/data/local/tmp/dfr-rootstage.log
-  : >"$SIDE" 2>/dev/null
-}
-side "==== root 阶段启动 pid=$$ uid=$(id -u) ctx=$(cat /proc/self/attr/current 2>/dev/null | tr -d '\000') ===="
-
-# ── 管理器包名：App 里选中的优先 ──
-pref_mgr() {
-  _p=""
-  for f in "$CE/shared_prefs/dsh_mgr.xml" "$DE/shared_prefs/dsh_mgr.xml"; do
-    [ -f "$f" ] || continue
-    _p=$(sed -n 's/.*name="pkg"[^>]*>\([^<]*\)<.*/\1/p' "$f" 2>/dev/null | head -1)
-    [ -n "$_p" ] && break
-  done
-  echo "$_p"
-}
+fi
+side "==== root 阶段启动 pid=$$ uid=$(id -u) ctx=$(cat /proc/self/attr/current 2>/dev/null | tr -d '\000') post=${DFR_POST_INSMOD:-0} ===="
 
 mgr_dir_ok() { ls -d /data/app/*/"$1"-* >/dev/null 2>&1; }
-
-is_elf() {
-  [ -f "$1" ] || return 1
-  [ "$(head -c 4 "$1" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]
-}
 
 pick_manager() {
   _sel=$(pref_mgr)
@@ -112,7 +159,6 @@ pick_manager() {
 }
 
 # ── ksud：管理器自带 → 本工具预置 → （校验过的）历史兜底 ──
-# 结果写进全局 KSUD（不要用 echo，避免 say 的日志混进命令替换）
 KSUD=""
 find_ksud() {
   KSUD=""
@@ -147,16 +193,6 @@ find_ksud() {
   return 1
 }
 
-# ── 驱动存在性：只看内核可见性，不调用 su（调用 su 会等授权弹窗）──
-mod_loaded() {
-  grep -qiE 'kernelsu|kernelsu_|sukisu|resukisu|ksunext|kowsu|7ksu|7kimisu|kimi|kernel_su|^ksu' /proc/modules 2>/dev/null && return 0
-  for m in /sys/module/*ksu* /sys/module/*kimi* /sys/module/*sukisu*; do
-    [ -e "$m" ] && return 0
-  done
-  return 1
-}
-
-# 等驱动可见（默认 6 秒；模块 init 期间登记有先后，别只 grep 一次）
 wait_driver() {
   _i=0
   while [ "$_i" -lt "${1:-6}" ]; do
@@ -167,7 +203,6 @@ wait_driver() {
   mod_loaded
 }
 
-# KMI 精确推导（androidNN-M.m），与竞速版 bootstrap 同款
 kmi_exact() {
   _rel=$(uname -r)
   _A=$(printf '%s' "$_rel" | grep -o 'android[0-9]*' | head -1)
@@ -176,7 +211,6 @@ kmi_exact() {
   [ -n "$_A" ] && [ -n "$_M" ] && [ -n "$_m" ] && echo "${_A}-${_M}.${_m}" || echo ""
 }
 
-# su 探针：竞速版靠这个判定"授权已建立"，比 /proc/modules 可靠
 su_probe() {
   _p=1
   for _s in /system/bin/su /data/adb/ksu/bin/su /debug_ramdisk/su; do
@@ -191,7 +225,6 @@ su_probe() {
   return $_p
 }
 
-# 早期禁用 KSU 模块（竞速版 bootstrap 的做法；放 keep_modules 可跳过）
 disable_ksu_modules() {
   if [ ! -f "$CE/disable_modules" ]; then
     say "   保留 KSU 模块（默认不禁用；如需禁用请建 disable_modules）"
@@ -205,9 +238,7 @@ disable_ksu_modules() {
   say "   已禁用 KSU 模块: $_n 个"
 }
 
-# 调 ksud 一律带超时且不阻塞脚本：本机 ksud 在驱动装载后可能卡在内核态
 krun() {
-  # krun <可执行> <秒> <输出文件> <args...>
   _bin=$1
   _sec=$2
   _out=$3
@@ -228,8 +259,6 @@ krun() {
   return 124
 }
 
-# SELinux 策略重载：KernelSU 装完驱动后需要重新 load_policy，管理器才连得上
-# （参考"月虹提权助手"的 yhroot_ksu_activate.sh：setenforce 0 + load_policy 重试 10 次 + 恢复 enforcing）
 policy_fixup() {
   LP=1
   echo 0 > /sys/fs/selinux/enforce 2>/dev/null
@@ -248,7 +277,6 @@ policy_fixup() {
   done
   [ "$LP" = "0" ] || say "!! load_policy 连续 10 次失败（rc=$LP）"
   side "policy_fixup load_policy rc=$LP /proc_modules_kernelsu=$(grep -c kernelsu /proc/modules 2>/dev/null)"
-  # 参考工具要求：模块必须能在 /proc/modules 里看到
   _i=0
   while [ "$_i" -lt 50 ]; do
     grep -q kernelsu /proc/modules 2>/dev/null && break
@@ -263,7 +291,6 @@ policy_fixup() {
   return 0
 }
 
-# SELinux 收口：默认还回 Enforcing（延迟 2 秒，避免抢在 ksud late-load 收尾之前）
 restore_selinux() {
   if [ -f "$CE/keep_permissive" ]; then
     say "SELinux 保持宽容（检测到 $CE/keep_permissive）"
@@ -273,13 +300,15 @@ restore_selinux() {
   say "SELinux 将在 2 秒后恢复 Enforcing"
 }
 
-# 三条件明细标记：uid=0 + su/ksu 域 + CapEff 非空，才写 ksu_ok
+CE_OWNER=$(stat -c '%u:%g' "$CE" 2>/dev/null)
+fix_ce_owner() {
+  [ -n "$CE_OWNER" ] && chown "$CE_OWNER" "$@" 2>/dev/null || true
+}
+
 mark_ok() {
   _uid=$(id -u 2>/dev/null)
   _ctx=$(cat /proc/self/attr/current 2>/dev/null | tr -d '\000')
   _cap=$(grep '^CapEff' /proc/self/status 2>/dev/null | awk '{print $2}')
-  # 特权 helper 由 LKM 的 call_usermodehelper 拉起，域是 u:r:kernel:s0；
-  # su 通道则是 su/ksu 域。三种都算“特权域”，只看内核域会永远落不了标记。
   case "$_ctx" in
     *su*|*ksu*|*kernel*) _dom=1 ;;
     *) _dom=0 ;;
@@ -289,6 +318,7 @@ mark_ok() {
       "$_uid" "$(date)" "$(getenforce 2>/dev/null)" "${1:-rootstage}" "$_ctx" "$_cap" "$MGR" "${WAY:-?}" >"$MARK" 2>/dev/null
     echo ok >"$DE/ksu_ok" 2>/dev/null
     chmod 644 "$MARK" "$DE/ksu_ok" "$LOG" "$CE/ksu_loaded" 2>/dev/null
+    fix_ce_owner "$MARK" "$DE/ksu_ok" "$LOG" "$CE/ksu_loaded"
     rm -f "$LOST" 2>/dev/null
     return 0
   fi
@@ -297,36 +327,9 @@ mark_ok() {
   return 1
 }
 
-# 只检测不重打的守护
+# v7: 取消无用的 24h guard.sh 轮询，仅清理旧残留与 Job #77
 guard_start() {
-  cat >"$CE/guard.sh" <<'GUARD'
-#!/system/bin/sh
-LOG=/data/user/0/df.r/guard.log
-LOST=/data/user/0/df.r/root_lost
-mod_loaded() {
-  grep -qiE 'kernelsu|sukisu|resukisu|ksunext|kowsu' /proc/modules 2>/dev/null && return 0
-  for m in /sys/module/*ksu* /sys/module/*kimi*; do [ -e "$m" ] && return 0; done
-  return 1
-}
-echo "guard start $(date)" >>"$LOG" 2>/dev/null
-i=0
-while [ "$i" -lt 1440 ]; do
-  if mod_loaded && [ -x /data/adb/ksu/bin/ksud ]; then
-    echo "$(date) ok drv=1" >>"$LOG" 2>/dev/null
-  else
-    echo "$(date) LOST drv=0" >>"$LOG" 2>/dev/null
-    {
-      date
-      echo "root 掉线（驱动不可见）。请重启手机后重新点一次「一键」，不要在同一开机内反复点。"
-    } >>"$LOST" 2>/dev/null
-    break
-  fi
-  i=$((i + 1))
-  sleep 60
-done
-GUARD
-  chmod 755 "$CE/guard.sh" 2>/dev/null
-  setsid "$CE/guard.sh" </dev/null >/dev/null 2>&1 &
+  cleanup_legacy_guard
 }
 
 if [ "${DFR_POST_INSMOD:-0}" = "1" ]; then
@@ -336,10 +339,12 @@ else
 fi
 say "=== root 阶段 $(date) uid=$(id -u) ctx=$(cat /proc/self/attr/current 2>/dev/null) post=${DFR_POST_INSMOD:-0} ==="
 
-# ① 前置条件：仅在 insmod 前临时 Permissive；DFR_POST_INSMOD=1 已在 u:r:ksu:s0 中，保持 Enforcing 不动
-if [ "${DFR_POST_INSMOD:-0}" != "1" ]; then
-  setenforce 0 2>/dev/null
-  echo 0 > /proc/sys/kernel/kptr_restrict 2>/dev/null
+# ① 前置条件：仅在真正需要装载内核驱动时临时 Permissive；驱动已就绪时保持 Enforcing 不动
+if [ "${DFR_POST_INSMOD:-0}" != "1" ] && ! mod_loaded; then
+  if [ ! -f "$CE/ksu_loaded" ] || [ "$(stat -c %Y "$CE/ksu_loaded" 2>/dev/null || echo 0)" -lt "$BOOT_MIN" ] 2>/dev/null; then
+    setenforce 0 2>/dev/null
+    echo 0 > /proc/sys/kernel/kptr_restrict 2>/dev/null
+  fi
 fi
 say "enforce=$(getenforce 2>/dev/null) kptr_restrict=$(cat /proc/sys/kernel/kptr_restrict 2>/dev/null) uname=$(uname -r)"
 
@@ -347,19 +352,23 @@ say "enforce=$(getenforce 2>/dev/null) kptr_restrict=$(cat /proc/sys/kernel/kptr
 pick_manager
 PKG=$MGR
 
-# SukiSU 系：优先用包内自带的 SukiSU ksud（它内嵌 SukiSU 自己的 LKM 镜像，
-# late-load 时会按 KMI 取 android13-5.15_kernelsu.ko 并自动改写 vermagic——
-# 这就是官方管理器在自己机器上装驱动的方式，绕开本机 insmod 直接拒绝 .ko 的问题）
-# 包内预置件：SukiSU ksud（自带内存装载器）+ SukiSU 的 kernelsu.ko
-# 本机 GKI 内核没开 CONFIG_MODULES，裸 insmod 的 finit_module 必然 ENOENT；
-# SukiSU ksud 的 `insmod` 子命令是"带 kallsyms 恢复的内存装载器"，不经过内核模块子系统。
 _apk=""
 for _a in $(ls /data/app/*/df.r-*/base.apk 2>/dev/null); do _apk=$_a; break; done
 _extract() {
-  # $1=资产名 $2=目标文件（总是覆盖：设备上可能残留旧版本同尺寸的文件）
+  # $1=资产名 $2=目标文件 $3=是否要求 ELF (1/0)
+  _need=0
+  if [ ! -s "$2" ]; then
+    _need=1
+  elif [ -n "$_apk" ] && [ "$_apk" -nt "$2" ]; then
+    _need=1
+  elif [ "${3:-0}" = "1" ] && ! is_elf "$2"; then
+    _need=1
+  fi
+  [ "$_need" = "1" ] || return 0
   if [ -n "$_apk" ]; then
     if unzip -o -p "$_apk" "assets/$1" > "$2.tmp" 2>/dev/null && [ -s "$2.tmp" ]; then
       mv -f "$2.tmp" "$2"
+      fix_ce_owner "$2"
       say "已从 APK 取出 $1: $2 ($(stat -c %s "$2" 2>/dev/null) B)"
     else
       say "!! 无法从 APK 取出 $1（unzip 不可用？）"
@@ -367,25 +376,26 @@ _extract() {
     rm -f "$2.tmp" 2>/dev/null
   fi
 }
+
 SUKI_KSUD=""
 NOVA_KSUD=""
 DIAG_V="?"
 DIAG_ADD="?"
+_JUST_LOADED=0
 case "$MGR" in
   com.sukisu.nova|com.sukisu.ultra|com.resukisu.resukisu|com.rifsdx.ksunext)
     if [ "${DFR_POST_INSMOD:-0}" != "1" ]; then
-      _extract ksud_suki "$CE/files/ksud_suki"
+      _extract ksud_suki "$CE/files/ksud_suki" 1
       chmod 755 "$CE/files/ksud_suki" 2>/dev/null
-      _extract ksud_nova "$CE/files/ksud_nova"
+      _extract ksud_nova "$CE/files/ksud_nova" 1
       chmod 755 "$CE/files/ksud_nova" 2>/dev/null
-      _extract ksu.ko "$CE/files/ksu.ko"
+      _extract ksu.ko "$CE/files/ksu.ko" 0
     fi
     is_elf "$CE/files/ksud_suki" && SUKI_KSUD=$CE/files/ksud_suki
     is_elf "$CE/files/ksud_nova" && NOVA_KSUD=$CE/files/ksud_nova || NOVA_KSUD=$SUKI_KSUD
     ;;
 esac
 
-# 校验候选 ksud（优先使用已安装 SukiSU Nova 自带的新版 ksud，避免降级覆盖；同时防 Official KSU / UAPI 错配 / 损坏文件）
 _WANT_UAPI=""
 probe_nova_ksud() {
   _c="$1"
@@ -418,7 +428,6 @@ select_nova_ksud() {
     _WANT_UAPI=$(timeout 5 "$SUKI_KSUD" --version 2>/dev/null | sed -n 's/.*(\(uapi: *[0-9][0-9]*\)).*/\1/p' | head -n 1)
   fi
   [ -n "$_WANT_UAPI" ] || _WANT_UAPI="uapi: 6"
-  # 1) 优先取已安装 SukiSU Nova APK 内的混淆 lib*.so（>1MB），兼容更新 APK 后未先打开 App 的场景
   for _cand in /data/app/*/com.sukisu.nova-*/lib/arm64/lib*.so; do
     [ -f "$_cand" ] || continue
     _csz=$(stat -c %s "$_cand" 2>/dev/null)
@@ -429,7 +438,6 @@ select_nova_ksud() {
       return 0
     fi
   done
-  # 2) 次选 /data/adb/ksud（已通过 UAPI + extension/manager + 内核通信校验）
   if [ -f /data/adb/ksud ] && [ ! -L /data/adb/ksud ]; then
     chmod 755 /data/adb/ksud 2>/dev/null
     if probe_nova_ksud /data/adb/ksud; then
@@ -438,7 +446,6 @@ select_nova_ksud() {
       return 0
     fi
   fi
-  # 3) 安全回退：使用本工具内置的 ksud_nova（与内置 ksu.ko 同 UAPI）
   if is_elf "$CE/files/ksud_nova"; then
     chmod 755 "$CE/files/ksud_nova" 2>/dev/null
     NOVA_KSUD=$CE/files/ksud_nova
@@ -470,8 +477,10 @@ launch_sukisu_nova() {
 }
 
 finish_sukisu_post_insmod() {
+  _JUST_LOADED=1
   date > "$CE/ksu_loaded" 2>/dev/null
   chmod 644 "$CE/ksu_loaded" 2>/dev/null
+  fix_ce_owner "$CE/ksu_loaded"
   WAY="suki-insmod"
   say "   ✓ 已切入 $(cat /proc/self/attr/current 2>/dev/null | tr -d '\000') 完成后续装配"
   disable_ksu_modules
@@ -523,7 +532,7 @@ fi
 if [ "${DFR_POST_INSMOD:-0}" = "1" ]; then
   say "-- 进入 u:r:ksu:s0 收尾阶段（跳过 insmod）"
   finish_sukisu_post_insmod
-elif [ -f "$CE/ksu_loaded" ] && [ "$(stat -c %Y "$CE/ksu_loaded" 2>/dev/null)" -ge "$BOOT" ] 2>/dev/null; then
+elif [ -f "$CE/ksu_loaded" ] && [ "$(stat -c %Y "$CE/ksu_loaded" 2>/dev/null || echo 0)" -ge "$BOOT_MIN" ] 2>/dev/null; then
   say "-- 本次开机已成功 late-load 过（ksu_loaded 标记）⇒ 跳过重复装载（重复装载会双挂 hook，实测会重启）"
 elif mod_loaded; then
   say "-- 内核已有 kernelsu 驱动 ⇒ 只装配用户态，不碰内核"
@@ -532,16 +541,11 @@ elif [ -n "$SUKI_KSUD" ] && [ -s "$CE/files/ksu.ko" ]; then
   side "SukiSU 通道 ksud=$SUKI_KSUD ko_size=$(stat -c %s "$CE/files/ksu.ko" 2>/dev/null)"
   chmod 755 "$SUKI_KSUD" 2>/dev/null
   rm -f "$CE/insmod_rc" 2>/dev/null
-  # 关键修复：ksu.ko 装入瞬间会把 SELinux 恢复为 Enforcing，导致 u:r:kernel:s0 失去 exec toybox 和写 app_data_file 权限。
-  # 因此在 insmod 之前（仍为 Permissive），预先以 uid=2000 + u:r:shell:s0 启动接力进程；
-  # ksu.ko 装入并开启 allow_shell=1 后，该接力进程通过 /system/bin/su 立即切入 u:r:ksu:s0 完成注册、落 ksu_ok 并打开 SukiSU Nova。
   _BB=""
   for _b in /data/adb/ksu/bin/busybox /data/adb/magisk/busybox; do
     [ -x "$_b" ] && { _BB="$_b"; break; }
   done
   if [ -n "$_BB" ] && [ -x /system/bin/runcon ]; then
-    # 关键：在 call_usermodehelper 环境下 toybox(grep/sleep) 会在 uid=2000 下 SIGSEGV，
-    # 因此接力循环 100% 仅用 mksh 内建(coprocess read -t 1) + 静态链接的 /system/bin/su。
     setsid "$_BB" setuidgid 2000 /system/bin/runcon u:r:shell:s0 /system/bin/sh -c '
       read _hold |&
       _cop=$!
@@ -562,7 +566,6 @@ elif [ -n "$SUKI_KSUD" ] && [ -s "$CE/files/ksu.ko" ]; then
   fi
   "$SUKI_KSUD" insmod "$CE/files/ksu.ko" allow_shell=1 >>"$LOG" 2>&1
   RC=$?
-  # 若 SELinux 已被 ksu.ko 恢复为 Enforcing，当前 u:r:kernel:s0 进程到此结束，由上面的 u:r:ksu:s0 接力进程完成后续步骤。
   if [ -n "$_BB" ] && [ -x /system/bin/runcon ]; then
     exit 0
   fi
@@ -576,7 +579,7 @@ elif [ -n "$SUKI_KSUD" ] && [ -s "$CE/files/ksu.ko" ]; then
       RC=$?
       say "   回退 late-load rc=$RC"
       [ "$RC" = "0" ] && policy_fixup
-      [ "$RC" = "0" ] && { date > "$CE/ksu_loaded" 2>/dev/null; WAY="ksud-late-load"; }
+      [ "$RC" = "0" ] && { date > "$CE/ksu_loaded" 2>/dev/null; WAY="ksud-late-load"; _JUST_LOADED=1; }
     else
       say "!! 也没有官方 ksud 可用，无法装载驱动"
     fi
@@ -598,9 +601,7 @@ else
       RC=$?
       say "   自动探测 late-load rc=$RC"
     fi
-    # rc=0 = 驱动已进内核。即使应用侧看不到 /proc/modules，也要留证据，
-    # 否则同一开机内会被当成“没成功”而重复打链（重复写页缓存会 panic → 自动重启）
-    [ "$RC" = "0" ] && { date > "$CE/ksu_loaded" 2>/dev/null; WAY="ksud-late-load"; policy_fixup; }
+    [ "$RC" = "0" ] && { date > "$CE/ksu_loaded" 2>/dev/null; WAY="ksud-late-load"; _JUST_LOADED=1; policy_fixup; }
     wait_driver 6 && say "   驱动已可见（自动探测）"
     if [ -f "$CE/ksu_loaded" ]; then
       say "   自动探测已成功（ksu_loaded）⇒ 不再逐个 KMI 重试，避免二次装载"
@@ -614,10 +615,10 @@ else
           "$KSUD" late-load --kmi "$k" >>"$LOG" 2>&1
           RC=$?
           say "      rc=$RC（不带 --package-name 复试）"
-          [ "$RC" = "0" ] && date > "$CE/ksu_loaded" 2>/dev/null
+          [ "$RC" = "0" ] && { date > "$CE/ksu_loaded" 2>/dev/null; _JUST_LOADED=1; }
         else
           say "      rc=$RC"
-          [ "$RC" = "0" ] && date > "$CE/ksu_loaded" 2>/dev/null
+          [ "$RC" = "0" ] && { date > "$CE/ksu_loaded" 2>/dev/null; _JUST_LOADED=1; }
         fi
         wait_driver 6 && say "   驱动已可见（--kmi $k）"
       done
@@ -626,7 +627,7 @@ else
 fi
 
 # ③-收尾：驱动在（或 late-load rc=0）就立刻落标记 + 清 /dev/df 互斥
-if mod_loaded || { [ -f "$CE/ksu_loaded" ] && [ "$(stat -c %Y "$CE/ksu_loaded" 2>/dev/null)" -ge "$BOOT" ] 2>/dev/null; }; then
+if mod_loaded || { [ -f "$CE/ksu_loaded" ] && [ "$(stat -c %Y "$CE/ksu_loaded" 2>/dev/null || echo 0)" -ge "$BOOT_MIN" ] 2>/dev/null; }; then
   mark_ok rootstage-early
   rm -f /dev/df /dev/dfm0 /dev/dfm1 2>/dev/null
   say "标记已落（$MARK）+ /dev/df 已清"
@@ -642,7 +643,7 @@ if [ -L /data/adb/ksu/bin/ksud ] && [ "$(readlink /data/adb/ksu/bin/ksud 2>/dev/
   say "已修：/data/adb/ksu/bin/ksud 软链互指（删除旧链）"
 fi
 
-# ④ 装配用户态：/data/adb/ksu/bin/{ksud,su} + /data/adb/ksud（优先使用校验通过的 Nova 新版 ksud，安全回退内置副本）
+# ④ 装配用户态：/data/adb/ksu/bin/{ksud,su} + /data/adb/ksud
 case "$MGR" in
   com.sukisu.nova|com.sukisu.ultra|com.resukisu.resukisu|com.rifsdx.ksunext)
     if [ "${DFR_POST_INSMOD:-0}" != "1" ] && mod_loaded; then
@@ -673,8 +674,8 @@ if [ -n "$KSUD" ]; then
   ln -sf /data/adb/ksud /data/adb/ksu/bin/su 2>/dev/null
 fi
 
-# ⑤ 结论（本机 /proc/modules 里看不到 ksu，ksu_loaded 由 rc=0 落盘，同样算成功）
-if mod_loaded || { [ -f "$CE/ksu_loaded" ] && [ "$(stat -c %Y "$CE/ksu_loaded" 2>/dev/null)" -ge "$BOOT" ] 2>/dev/null; }; then
+# ⑤ 结论
+if mod_loaded || { [ -f "$CE/ksu_loaded" ] && [ "$(stat -c %Y "$CE/ksu_loaded" 2>/dev/null || echo 0)" -ge "$BOOT_MIN" ] 2>/dev/null; }; then
   mark_ok rootstage
   rm -f /dev/df /dev/dfm0 /dev/dfm1 2>/dev/null
   say "OK root 就绪（驱动=已检测到 管理器=$MGR）"
@@ -690,7 +691,7 @@ if mod_loaded || { [ -f "$CE/ksu_loaded" ] && [ "$(stat -c %Y "$CE/ksu_loaded" 2
   say "== 小结 way=$WAY 驱动版本=${DIAG_V} 管理器登记=${DIAG_ADD} =="
   guard_start
   setenforce 1 2>/dev/null || true
-  if [ "$MGR" = "com.sukisu.nova" ]; then
+  if [ "$MGR" = "com.sukisu.nova" ] && [ "$_JUST_LOADED" = "1" ]; then
     launch_sukisu_nova
   fi
   exit 0

@@ -2,7 +2,7 @@
 
 **Language / Ngôn ngữ:** **English** | [Tiếng Việt](README.vi.md)
 
-Community patch (`v6`) for **`淡漠临时root` (`v13.01-suki`)** that fixes temporary root activation with **SukiSU Nova** on **iQOO Z9 CN (`V2361A`, Kernel `5.15.178`, OriginOS 5)**.
+Community patch (`v7`) for **`淡漠临时root` (`v13.01-suki`)** that fixes temporary root activation with **SukiSU Nova** and eliminates background CPU/RAM/flash overhead on **iQOO Z9 CN (`V2361A`, Kernel `5.15.178`, OriginOS 5)**.
 
 > [!IMPORTANT]
 > **Original Author & DMCA Notice**
@@ -27,6 +27,12 @@ Community patch (`v6`) for **`淡漠临时root` (`v13.01-suki`)** that fixes tem
    - Syncs `/data/adb/ksud` and `/data/adb/ksu/bin/ksud` byte-for-byte via `cmp -s` (no external `post-fs-data.d` sync script needed).
 4. **Keeps KernelSU modules enabled by default:** No longer creates `disable` files for installed modules on activation (only disables them if `$CE/disable_modules` is manually created).
 5. **Minimal `SigCheck` bypass for self-signing (`classes.dex + 0x31f78`):** Patches exactly 4 bytes (`38 00 07 00` → `00 00 00 00`, `if-eqz v0, +7` → `nop; nop`) inside `df.root.SigCheck.verify()`, with strict byte-match verification before patching.
+6. **Zero background bloat & SELinux hardening (new in `v7`):**
+   - **Disables 15-minute periodic `AutoRootJobService` (`Job #77`, `classes.dex + 0x2d3e0`):** Patches 4 bytes (`38 00 48 00` → `29 00 48 00`, `if-eqz v0, +0x48` → `goto/16 +0x48`) inside `MainActivity.onCreate()` so the app stops waking every 15 minutes (pass `--keep-periodic-job` to `patch_dfr.py` if you rely on the 15-min cold-boot retry).
+   - **Pre-detach fast-path in `rootstage_v7.sh`:** When root is already active in the current boot with matching `mgr=` and valid ELF `ksud`, returns synchronously without forking a background shell, without dropping SELinux to `Permissive`, without overwriting `/sdcard/Download/dfr-rootstage.log`, and without `force-stop`/relaunching SukiSU Nova.
+   - **Removes redundant 24h `guard.sh` loop:** Verified `0` references to `guard.sh` / `guard.log` / `root_lost` across the entire APK (`classes.dex`, `classes2.dex`, assets, `.so`); cleans up legacy `guard.sh` processes & `Job #77` automatically (previously accumulated 50+ duplicate shell processes after Soft Reboots).
+   - **No redundant 16.4 MB flash rewrites:** `_extract()` only extracts `ksud_suki`/`ksud_nova`/`ksu.ko` when missing, non-ELF, or older than `base.apk`, and aligns ownership to the app UID:GID to eliminate `installd` GID warnings.
+   - **One-shot `launch_sukisu_nova`:** Only auto-opens SukiSU Nova right after a fresh kernel load (`DFR_POST_INSMOD=1` / `_JUST_LOADED=1`).
 
 ---
 
@@ -52,12 +58,14 @@ Community patch (`v6`) for **`淡漠临时root` (`v13.01-suki`)** that fixes tem
 python3 patch_dfr.py \
   --input /path/to/df_r_v13.01_suki_original.apk \
   --sukisu-nova-apk /path/to/SukiSU_Nova_v3.0.0-r1.apk \
-  --output df_r_SukiSU_Nova_Fixed.apk
+  --output df_r_SukiSU_Nova_Fixed_v7.apk
 
 # Option B: Without offline fallback (uses SukiSU Nova installed on the device at runtime)
 python3 patch_dfr.py \
   --input /path/to/df_r_v13.01_suki_original.apk \
-  --output df_r_SukiSU_Nova_Fixed.apk
+  --output df_r_SukiSU_Nova_Fixed_v7.apk
+
+# Optional: add --keep-periodic-job to retain the upstream 15-minute Job #77
 ```
 
 ---
@@ -70,10 +78,10 @@ When running `patch_dfr.py` on the unmodified `v13.01-suki` APK, `classes.dex`, 
 |---|---:|---|
 | Original `淡漠临时root v13.01-suki` APK | `49658814` | `77c3d32cb7b24a104e2d8410253c6538aa249499ee375c66fc2099fd53f6d556` |
 | Original `classes.dex` | `210256` | `d4b96a5fee0993114e27d94a629b6561f966bd62dd7782fc2e07171dff3dfd80` |
-| Patched `classes.dex` (`0x31f78` 4-byte patch) | `210256` | `c868a1fc2f6beae65772ff481ff81df3fd17f2aa6e2677efb874635284a9a718` |
-| `rootstage_v6.sh` (`assets/rootstage.sh`) | `28496` | `63686966141981a04de6ae8244f2b0d36150b3dfac1b3363458632643293476c` |
+| Patched `classes.dex` (`0x31f78` SigCheck + `0x2d3e0` Job #77 skip) | `210256` | `39b1d27896faa4ebcf31796407b93bd4583fa95cb6087d41be4017c44d12e1d4` |
+| `rootstage_v7.sh` (`assets/rootstage.sh`) | `26253` | `43e3a52a158556e555db34f6e57dcc4f48dc4e22bdbce055cf4974a06d0c5536` |
 | Fallback `ksud_nova` (`manager-ci-14-ge85c7863`, `uapi: 6`) | `7049680` | `2cf244d8151f26b1ea222a0a08bfdf4e068d0e538e342a90608634031d480407` |
-| Optional Prebuilt `df_r_SukiSU_Nova_Fixed.apk` (v6) | `55015611` | `c6bfac17d678d7e303a672256c9164be1db9341baeb0e6e9415edb677a8a61ce` |
+| Optional Prebuilt `df_r_SukiSU_Nova_Fixed_v7.apk` (v7) | `55081147` | `40663635feac9bbd349a1e27ad2e3d8ea0374c9bdbc99e82ca541e72e4866b7c` |
 
 ---
 
